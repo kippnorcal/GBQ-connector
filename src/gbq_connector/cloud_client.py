@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from io import StringIO
 from os import getenv
@@ -106,18 +107,106 @@ class CloudStorageClient:
             except NotFound:
                 raise CloudFileNotFoundError(f"File '{blob.name}' not found in bucket '{bucket.name}'.")
 
+    def copy_folder(
+        self,
+        source_bucket: str,
+        source_prefix: str,
+        destination_prefix: str,
+        destination_bucket: Union[str, None] = None,
+        overwrite: bool = True,
+        move: bool = False,
+        max_workers: int = 1,
+    ) -> list[str]:
+        """
+        Copies every object under a folder prefix in Google Cloud Storage to another folder.
+
+        Subfolders and folder placeholder objects are copied with the same structure.
+        If destination_bucket is not given, the copy stays in the source bucket.
+
+        If overwrite is False, files that already exist at the destination are skipped.
+        If move is True, each source file is deleted after it is copied. Skipped files
+        are not deleted. If max_workers is greater than 1, files are copied in parallel
+        using that many threads.
+
+        Returns the destination names of the files that were copied.
+        """
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1.")
+
+        source_prefix = self._normalize_folder_prefix(source_prefix)
+        destination_prefix = self._normalize_folder_prefix(destination_prefix)
+        destination_bucket = destination_bucket or source_bucket
+
+        if source_bucket == destination_bucket and (
+            source_prefix.startswith(destination_prefix) or destination_prefix.startswith(source_prefix)
+        ):
+            raise ValueError(
+                f"Source folder '{source_prefix}' and destination folder '{destination_prefix}' "
+                f"overlap in bucket '{source_bucket}'."
+            )
+
+        src_bucket = self._storage_client.bucket(source_bucket)
+        dst_bucket = self._storage_client.bucket(destination_bucket)
+
+        # Store the listing before copying so new objects are never picked up mid-copy
+        source_blobs = list(src_bucket.list_blobs(prefix=source_prefix))
+        if not source_blobs:
+            raise CloudFileNotFoundError(
+                f"No files found under '{source_prefix}' in bucket '{source_bucket}'."
+            )
+
+        existing_names = set()
+        if not overwrite:
+            existing_names = {blob.name for blob in dst_bucket.list_blobs(prefix=destination_prefix)}
+
+        to_copy = []
+        for source_blob in source_blobs:
+            new_name = destination_prefix + source_blob.name[len(source_prefix):]
+            if new_name not in existing_names:
+                to_copy.append((source_blob, new_name))
+
+        def copy_one(item: tuple) -> str:
+            source_blob, new_name = item
+            destination_blob = dst_bucket.blob(new_name)
+
+            # rewrite works for objects of any size and across locations and storage classes
+            token, _, _ = destination_blob.rewrite(source_blob)
+            while token is not None:
+                token, _, _ = destination_blob.rewrite(source_blob, token=token)
+
+            if move:
+                try:
+                    source_blob.delete()
+                except NotFound:
+                    raise CloudFileNotFoundError(
+                        f"File '{source_blob.name}' not found in bucket '{source_bucket}'."
+                    )
+            return new_name
+
+        if max_workers == 1:
+            return [copy_one(item) for item in to_copy]
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            return list(executor.map(copy_one, to_copy))
+
+    @staticmethod
+    def _normalize_folder_prefix(prefix: str) -> str:
+        """Adds a trailing slash to a folder prefix. An empty prefix means the bucket root."""
+        if prefix and not prefix.endswith("/"):
+            return prefix + "/"
+        return prefix
+
     def list_blobs(self, bucket: str, folder_prefix: str, file_extension: Union[None, str] = None) -> Iterable:
         """List all blobs in a folder in Google Cloud Storage, optionally filtering by file extension"""
         bucket = self._storage_client.bucket(bucket)
         blobs = bucket.list_blobs(prefix=folder_prefix)
-        if file_extension:
-            for blob in blobs:
-                if blob.name.lower().endswith(file_extension) and not blob.name.endswith("/"):
-                    yield blob
-        else:
-            for blob in blobs:
-                if blob.name.endswith("/"):
-                    yield blob
+        for blob in blobs:
+            # Skip folder placeholder objects
+            if blob.name.endswith("/"):
+                continue
+            if file_extension and not blob.name.lower().endswith(file_extension.lower()):
+                continue
+            yield blob
 
 
     def get_csv_blob_as_dataframe(self, bucket: str, blob_name: str) -> pd.DataFrame:
