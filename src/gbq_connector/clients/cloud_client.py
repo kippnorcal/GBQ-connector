@@ -10,7 +10,7 @@ from google.api_core.exceptions import NotFound
 from google.cloud import storage
 import pandas as pd
 
-from gbq_connector.exceptions import CloudFileNotFoundError
+from gbq_connector.utils.exceptions import CloudFileNotFoundError
 
 
 class CloudStorageClient:
