@@ -1,4 +1,4 @@
 from gbq_connector.clients.bigquery_client import BigQueryClient
 from gbq_connector.clients.cloud_client import CloudStorageClient
 from gbq_connector.clients.dbt_client import DbtClient
-from gbq_connector.exceptions import CloudFileNotFoundError
+from gbq_connector.utils.exceptions import CloudFileNotFoundError
