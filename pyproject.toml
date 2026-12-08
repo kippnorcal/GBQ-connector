@@ -36,8 +36,10 @@ testing = [
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = ["gbq_connector"]
 zip-safe = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.setuptools.package-data]
 gbq_connector = ["py.typed"]
