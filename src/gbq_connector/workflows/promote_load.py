@@ -13,7 +13,7 @@ Steps:
      metadata update, so table-level grants are kept
 
 Example:
-    from promote_load import promote_parquet_load, PromotionError
+    from gbq_connector import promote_parquet_load, PromotionError
 
     try:
         promote_parquet_load(
