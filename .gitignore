@@ -34,3 +34,6 @@ data/
 src/.DS_Store
 *.egg-info/
 app.log
+# Python bytecode
+__pycache__/
+*.py[cod]
