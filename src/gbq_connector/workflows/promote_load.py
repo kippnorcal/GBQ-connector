@@ -1,8 +1,10 @@
 """
-Promote a new GCS load to production by repointing a BigQuery external table.
+Promote a new GCS load of Parquet files to production by repointing a
+BigQuery external table.
 
 Steps:
-  1. Count the files in the new load's GCS prefix (one file = one record)
+  1. Count the .parquet files in the new load's GCS prefix
+     (one file = one record)
   2. Validate the new files through a temporary external table that exists
      only inside the query job (no permanent candidate table is created):
      BigQuery row count must match the file count, and the new count must be
@@ -11,16 +13,16 @@ Steps:
      metadata update, so table-level grants are kept
 
 Example:
-    from promote_load import promote_load, PromotionError
+    from promote_load import promote_parquet_load, PromotionError
 
     try:
-        promote_load(
+        promote_parquet_load(
             load_id="20261205T1100",
             project="my-project",
             bucket="my-bucket",
             prefix_root="events",
             prod_table="my-project.prod.events",
-            schema_path="events_schema.json",
+            schema_path="events_schema.json",   # optional
         )
     except PromotionError as e:
         # validation failed; prod still points at the previous load
@@ -29,6 +31,7 @@ Example:
 
 import logging
 import re
+from typing import Optional
 
 from google.api_core.exceptions import NotFound
 from google.cloud import bigquery, storage
@@ -40,32 +43,45 @@ log = logging.getLogger(__name__)
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_]+")
 
 
-def promote_load(
+def _parquet_config(uris: list[str]) -> bigquery.ExternalConfig:
+    """External table config for the Parquet files at the given URIs."""
+    ext = bigquery.ExternalConfig(bigquery.ExternalSourceFormat.PARQUET)
+    ext.source_uris = uris
+    options = bigquery.ParquetOptions()
+    # Read list columns written by pyarrow as ARRAY<T> instead of nested records
+    options.enable_list_inference = True
+    ext.parquet_options = options
+    return ext
+
+
+def promote_parquet_load(
     load_id: str,
     project: str,
     bucket: str,
     prefix_root: str,
     prod_table: str,
-    schema_path: str,
+    schema_path: Optional[str] = None,
     min_ratio: float = 0.75,
     max_ratio: float = 1.50,
-    source_format: str = "NEWLINE_DELIMITED_JSON",
 ) -> list:
     """
-    Validate a new load and publish it by repointing the prod external table.
+    Validate a new Parquet load and publish it by repointing the prod
+    external table.
 
     Args:
         load_id:       ID of the new load, e.g. "20261205T1100". Files are
                        expected at gs://<bucket>/<prefix_root>/load_id=<load_id>/
+                       and must end in .parquet; other files are ignored.
         project:       GCP project for the BigQuery and GCS clients.
         bucket:        GCS bucket holding the loads.
         prefix_root:   Path inside the bucket above the load_id= folders.
         prod_table:    Fully qualified external table consumers query,
                        e.g. "my-project.prod.events".
-        schema_path:   Path to the BigQuery JSON schema file.
+        schema_path:   Optional path to a BigQuery JSON schema file. If not
+                       given, the schema is read from the Parquet files, and
+                       prod's schema is replaced with it on every promotion.
         min_ratio:     Fail if new count < min_ratio * published count.
         max_ratio:     Fail if new count > max_ratio * published count.
-        source_format: External table format of the files.
 
     Returns:
         The source URIs prod pointed at before this run (empty on the first
@@ -79,33 +95,43 @@ def promote_load(
         raise ValueError(f"load_id may only contain letters, digits and _: {load_id!r}")
 
     prefix = f"{prefix_root.strip('/')}/load_id={load_id}/"
-    new_uris = [f"gs://{bucket}/{prefix}*"]
+    # Match only .parquet files: BigQuery fails on anything else it is pointed
+    # at, such as an empty _SUCCESS marker
+    new_uris = [f"gs://{bucket}/{prefix}*.parquet"]
 
     bq = bigquery.Client(project=project)
     gcs = storage.Client(project=project)
 
-    schema = bq.schema_from_json(schema_path)
+    schema = bq.schema_from_json(schema_path) if schema_path else None
 
     # ---- 1. Count files in the new load ------------------------------------
     file_count = 0
     for blob in gcs.list_blobs(bucket, prefix=prefix):
-        name = blob.name.rsplit("/", 1)[-1]
-        # Skip folder placeholders, marker files (_SUCCESS etc.) and empty files
-        if not name or name.startswith("_") or blob.size == 0:
-            continue
-        file_count += 1
+        # Count exactly the files the *.parquet URI will match
+        if blob.name.lower().endswith(".parquet") and blob.size:
+            file_count += 1
 
-    log.info("Files in gs://%s/%s: %d", bucket, prefix, file_count)
+    log.info("Parquet files in gs://%s/%s: %d", bucket, prefix, file_count)
     if file_count == 0:
-        raise PromotionError(f"No data files found in gs://{bucket}/{prefix}")
+        raise PromotionError(f"No .parquet files found in gs://{bucket}/{prefix}")
 
     # ---- 2. Validate through a temporary external table --------------------
-    ext = bigquery.ExternalConfig(source_format)
-    ext.source_uris = new_uris
-    ext.schema = schema
-    ext.max_bad_records = 0            # any malformed file fails the count query
+    ext = _parquet_config(new_uris)
+    if schema is not None:
+        ext.schema = schema
 
     job_config = bigquery.QueryJobConfig(table_definitions={"candidate": ext})
+
+    if schema is None:
+        # No schema given: take the one BigQuery reads from the Parquet files,
+        # so prod is published with the new load's schema rather than keeping
+        # whatever schema it had before. LIMIT 0 reads no rows.
+        schema = list(
+            bq.query("SELECT * FROM candidate LIMIT 0", job_config=job_config)
+            .result()
+            .schema
+        )
+
     new_rows = list(
         bq.query("SELECT COUNT(*) AS n FROM candidate", job_config=job_config).result()
     )[0].n
@@ -141,9 +167,7 @@ def promote_load(
                 )
 
     # ---- 3. Publish --------------------------------------------------------
-    new_ext = bigquery.ExternalConfig(source_format)
-    new_ext.source_uris = new_uris
-    new_ext.max_bad_records = 0
+    new_ext = _parquet_config(new_uris)
 
     if prod is None:
         table = bigquery.Table(prod_table, schema=schema)
