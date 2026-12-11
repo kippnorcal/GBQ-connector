@@ -27,6 +27,11 @@ Example:
     except PromotionError as e:
         # validation failed; prod still points at the previous load
         ...
+
+To undo a promotion, pass the URIs it returned to rollback_parquet_load:
+
+    previous = promote_parquet_load(...)
+    rollback_parquet_load("my-project.prod.events", previous)
 """
 
 import logging
@@ -58,6 +63,15 @@ def _parquet_config(uris: list[str]) -> bigquery.ExternalConfig:
     return ext
 
 
+def _schema_from_files(bq: bigquery.Client, ext: bigquery.ExternalConfig) -> list:
+    """The schema BigQuery reads from the files of an external config.
+    LIMIT 0 reads no rows."""
+    job_config = bigquery.QueryJobConfig(table_definitions={"files": ext})
+    return list(
+        bq.query("SELECT * FROM files LIMIT 0", job_config=job_config).result().schema
+    )
+
+
 def _parquet_row_count(blob: storage.Blob) -> int:
     """Row count from a Parquet file's footer, without reading its data."""
     try:
@@ -81,7 +95,7 @@ def promote_parquet_load(
     max_ratio: float = 1.50,
     bq_client: Optional[bigquery.Client] = None,
     gcs_client: Optional[storage.Client] = None,
-) -> list:
+) -> list[str]:
     """
     Validate a new Parquet load and publish it by repointing the prod
     external table.
@@ -155,12 +169,8 @@ def promote_parquet_load(
     if schema is None:
         # No schema given: take the one BigQuery reads from the Parquet files,
         # so prod is published with the new load's schema rather than keeping
-        # whatever schema it had before. LIMIT 0 reads no rows.
-        schema = list(
-            bq.query("SELECT * FROM candidate LIMIT 0", job_config=job_config)
-            .result()
-            .schema
-        )
+        # whatever schema it had before
+        schema = _schema_from_files(bq, ext)
 
     new_rows = list(
         bq.query("SELECT COUNT(*) AS n FROM candidate", job_config=job_config).result()
@@ -197,7 +207,9 @@ def promote_parquet_load(
                 f"{previous_uris}), so the size check cannot run. Nothing was "
                 f"published. Cause: {e}"
             ) from e
-        if old_rows:
+        if not old_rows:
+            log.warning("%s has 0 rows, so the size check was skipped.", prod_table)
+        else:
             ratio = new_rows / old_rows
             log.info("Published rows: %d  ratio: %.2f", old_rows, ratio)
             if not (min_ratio <= ratio <= max_ratio):
@@ -225,3 +237,67 @@ def promote_parquet_load(
     log.info("Published: %s now points to %s (previously %s)",
              prod_table, new_uris, previous_uris or "nothing")
     return previous_uris
+
+
+def rollback_parquet_load(
+    prod_table: str,
+    previous_uris: list[str],
+    *,
+    schema_path: Optional[str] = None,
+    project: Optional[str] = None,
+    bq_client: Optional[bigquery.Client] = None,
+) -> list[str]:
+    """
+    Point the prod external table back at the files it used before a
+    promotion. No validation is run: the previous files were validated when
+    they were promoted.
+
+    Args:
+        prod_table:    Fully qualified external table, as given to
+                       promote_parquet_load.
+        previous_uris: The list promote_parquet_load returned.
+        schema_path:   Optional path to a BigQuery JSON schema file. If not
+                       given, the schema is read from the previous files.
+        project:       GCP project for a client this function creates.
+                       Defaults to the GBQ_PROJECT environment variable.
+        bq_client:     Optional existing BigQuery client to use.
+
+    Arguments after previous_uris are keyword-only.
+
+    Returns:
+        The source URIs prod pointed at before the rollback.
+
+    Raises:
+        ValueError: previous_uris is empty (the promotion was the first
+                    load, so there is nothing to roll back to), or prod is
+                    not an external table.
+        google.api_core.exceptions.NotFound: prod_table does not exist, or
+                    the previous files have been deleted.
+    """
+    if not previous_uris:
+        raise ValueError(
+            f"No previous URIs given for {prod_table}; there is nothing to roll back to."
+        )
+
+    project = project or getenv("GBQ_PROJECT")
+    bq = bq_client or bigquery.Client(project=project)
+
+    prod = bq.get_table(prod_table)
+    if prod.external_data_configuration is None:
+        raise ValueError(f"{prod_table} is not an external table.")
+    replaced_uris = list(prod.external_data_configuration.source_uris)
+
+    ext = _parquet_config(list(previous_uris))
+    schema = (
+        bq.schema_from_json(schema_path) if schema_path else _schema_from_files(bq, ext)
+    )
+
+    # Same in-place update as promotion, so grants, labels and description
+    # are kept and a concurrent change makes this fail
+    prod.external_data_configuration = ext
+    prod.schema = schema
+    bq.update_table(prod, ["external_data_configuration", "schema"])
+
+    log.info("Rolled back: %s now points to %s (was %s)",
+             prod_table, previous_uris, replaced_uris)
+    return replaced_uris

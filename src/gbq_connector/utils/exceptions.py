@@ -1,5 +1,5 @@
 
-class NoSchemaError(BaseException):
+class NoSchemaError(Exception):
     pass
 
 
