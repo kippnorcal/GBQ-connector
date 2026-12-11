@@ -18,11 +18,11 @@ Example:
     try:
         promote_parquet_load(
             load_id="20261205T1100",
-            project="my-project",
             bucket="my-bucket",
             prefix_root="events",
             prod_table="my-project.prod.events",
             schema_path="events_schema.json",   # optional
+            project="my-project",               # optional, else GBQ_PROJECT
         )
     except PromotionError as e:
         # validation failed; prod still points at the previous load
@@ -32,6 +32,7 @@ Example:
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from os import getenv
 from typing import Optional
 
 import pyarrow.parquet as pq
@@ -70,13 +71,16 @@ def _parquet_row_count(blob: storage.Blob) -> int:
 
 def promote_parquet_load(
     load_id: str,
-    project: str,
     bucket: str,
     prefix_root: str,
     prod_table: str,
+    *,
     schema_path: Optional[str] = None,
+    project: Optional[str] = None,
     min_ratio: float = 0.75,
     max_ratio: float = 1.50,
+    bq_client: Optional[bigquery.Client] = None,
+    gcs_client: Optional[storage.Client] = None,
 ) -> list:
     """
     Validate a new Parquet load and publish it by repointing the prod
@@ -86,7 +90,6 @@ def promote_parquet_load(
         load_id:       ID of the new load, e.g. "20261205T1100". Files are
                        expected at gs://<bucket>/<prefix_root>/load_id=<load_id>/
                        and must end in .parquet; other files are ignored.
-        project:       GCP project for the BigQuery and GCS clients.
         bucket:        GCS bucket holding the loads.
         prefix_root:   Path inside the bucket above the load_id= folders.
         prod_table:    Fully qualified external table consumers query,
@@ -94,8 +97,16 @@ def promote_parquet_load(
         schema_path:   Optional path to a BigQuery JSON schema file. If not
                        given, the schema is read from the Parquet files, and
                        prod's schema is replaced with it on every promotion.
+        project:       GCP project for clients this function creates. Defaults
+                       to the GBQ_PROJECT environment variable, then to the
+                       project of the default credentials. Ignored for a
+                       client passed in.
         min_ratio:     Fail if new count < min_ratio * published count.
         max_ratio:     Fail if new count > max_ratio * published count.
+        bq_client:     Optional existing BigQuery client to use.
+        gcs_client:    Optional existing Cloud Storage client to use.
+
+    Arguments after prod_table are keyword-only.
 
     Returns:
         The source URIs prod pointed at before this run (empty on the first
@@ -113,8 +124,9 @@ def promote_parquet_load(
     # at, such as an empty _SUCCESS marker
     new_uris = [f"gs://{bucket}/{prefix}*.parquet"]
 
-    bq = bigquery.Client(project=project)
-    gcs = storage.Client(project=project)
+    project = project or getenv("GBQ_PROJECT")
+    bq = bq_client or bigquery.Client(project=project)
+    gcs = gcs_client or storage.Client(project=project)
 
     schema = bq.schema_from_json(schema_path) if schema_path else None
 
