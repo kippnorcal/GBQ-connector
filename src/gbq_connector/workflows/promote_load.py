@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import pyarrow.parquet as pq
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import GoogleAPICallError, NotFound
 from google.cloud import bigquery, storage
 
 from gbq_connector.utils.exceptions import PromotionError
@@ -174,7 +174,17 @@ def promote_parquet_load(
             raise PromotionError(f"{prod_table} exists but is not an external table.")
         previous_uris = list(prod.external_data_configuration.source_uris)
 
-        old_rows = list(bq.query(f"SELECT COUNT(*) AS n FROM `{prod_table}`").result())[0].n
+        try:
+            old_rows = list(
+                bq.query(f"SELECT COUNT(*) AS n FROM `{prod_table}`").result()
+            )[0].n
+        except GoogleAPICallError as e:
+            # e.g. the files prod points at were deleted or moved
+            raise PromotionError(
+                f"Could not count rows in {prod_table} (currently pointing at "
+                f"{previous_uris}), so the size check cannot run. Nothing was "
+                f"published. Cause: {e}"
+            ) from e
         if old_rows:
             ratio = new_rows / old_rows
             log.info("Published rows: %d  ratio: %.2f", old_rows, ratio)
