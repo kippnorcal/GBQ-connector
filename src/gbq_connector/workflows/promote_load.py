@@ -3,12 +3,12 @@ Promote a new GCS load of Parquet files to production by repointing a
 BigQuery external table.
 
 Steps:
-  1. Count the .parquet files in the new load's GCS prefix
-     (one file = one record)
+  1. Find the .parquet files in the new load's GCS prefix and add up the row
+     counts stored in their footers
   2. Validate the new files through a temporary external table that exists
      only inside the query job (no permanent candidate table is created):
-     BigQuery row count must match the file count, and the new count must be
-     within the allowed ratio of the currently published count
+     BigQuery row count must match the footer total, and the new count must
+     be within the allowed ratio of the currently published count
   3. Repoint the prod external table at the new prefix with an in-place
      metadata update, so table-level grants are kept
 
@@ -31,8 +31,10 @@ Example:
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
+import pyarrow.parquet as pq
 from google.api_core.exceptions import NotFound
 from google.cloud import bigquery, storage
 
@@ -41,6 +43,7 @@ from gbq_connector.utils.exceptions import PromotionError
 log = logging.getLogger(__name__)
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_]+")
+_FOOTER_READ_WORKERS = 8
 
 
 def _parquet_config(uris: list[str]) -> bigquery.ExternalConfig:
@@ -52,6 +55,17 @@ def _parquet_config(uris: list[str]) -> bigquery.ExternalConfig:
     options.enable_list_inference = True
     ext.parquet_options = options
     return ext
+
+
+def _parquet_row_count(blob: storage.Blob) -> int:
+    """Row count from a Parquet file's footer, without reading its data."""
+    try:
+        with blob.open("rb") as f:
+            return pq.read_metadata(f).num_rows
+    except Exception as e:
+        raise PromotionError(
+            f"Could not read Parquet footer of gs://{blob.bucket.name}/{blob.name}: {e}"
+        ) from e
 
 
 def promote_parquet_load(
@@ -104,16 +118,20 @@ def promote_parquet_load(
 
     schema = bq.schema_from_json(schema_path) if schema_path else None
 
-    # ---- 1. Count files in the new load ------------------------------------
-    file_count = 0
-    for blob in gcs.list_blobs(bucket, prefix=prefix):
-        # Count exactly the files the *.parquet URI will match
-        if blob.name.lower().endswith(".parquet") and blob.size:
-            file_count += 1
-
-    log.info("Parquet files in gs://%s/%s: %d", bucket, prefix, file_count)
-    if file_count == 0:
+    # ---- 1. Count rows written, from the Parquet footers -------------------
+    # Select exactly the files the *.parquet URI will match
+    blobs = [
+        blob for blob in gcs.list_blobs(bucket, prefix=prefix)
+        if blob.name.lower().endswith(".parquet") and blob.size
+    ]
+    if not blobs:
         raise PromotionError(f"No .parquet files found in gs://{bucket}/{prefix}")
+
+    with ThreadPoolExecutor(max_workers=_FOOTER_READ_WORKERS) as pool:
+        expected_rows = sum(pool.map(_parquet_row_count, blobs))
+
+    log.info("Parquet files in gs://%s/%s: %d, rows in footers: %d",
+             bucket, prefix, len(blobs), expected_rows)
 
     # ---- 2. Validate through a temporary external table --------------------
     ext = _parquet_config(new_uris)
@@ -137,10 +155,11 @@ def promote_parquet_load(
     )[0].n
     log.info("Rows in new load: %d", new_rows)
 
-    if new_rows != file_count:
+    if new_rows != expected_rows:
         raise PromotionError(
-            f"Row count ({new_rows}) does not match file count ({file_count}) "
-            f"for gs://{bucket}/{prefix}. Nothing was published."
+            f"BigQuery row count ({new_rows}) does not match the row count in the "
+            f"Parquet footers ({expected_rows}) for gs://{bucket}/{prefix}. "
+            f"Nothing was published."
         )
 
     try:
