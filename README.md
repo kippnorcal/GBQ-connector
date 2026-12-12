@@ -141,6 +141,43 @@ rollback_parquet_load("my-project.prod.events", previous)
 `project` defaults to the `GBQ_PROJECT` environment variable. Existing clients can
 be passed as `bq_client` and `gcs_client`.
 
+### Deleting old loads
+
+Loads stay in Cloud Storage until they are deleted. After a successful promotion,
+`prune_parquet_loads` deletes old `load_id=` folders:
+
+```python
+from gbq_connector import prune_parquet_loads
+
+prune_parquet_loads(
+    "my-bucket", "events", "my-project.prod.events",
+    keep=3,                 # the published load + the 2 loads before it
+    protect_uris=previous,  # never delete the load a rollback goes back to
+    dry_run=True,           # log and return what would be deleted
+)
+```
+
+What it keeps:
+
+- the load prod points at, and every load newer than it (in progress or failed)
+- the newest `keep - 1` loads older than the published one (`keep` is at least 2)
+- any load in `protect_uris`
+
+Loads are ordered by `load_id` compared as text, so load IDs must sort in the
+order they were written, as timestamps like `20261205T1100` do. Nothing records
+which past loads passed validation, so an older load that failed still counts
+towards `keep`. Passing `protect_uris=previous` makes sure the rollback target is
+kept anyway.
+
+If prod does not exist, is not an external table, points somewhere other than a
+load folder under `prefix_root`, or changes while the function runs, it raises
+`PruneError` and deletes nothing. It returns the `gs://` folders it deleted.
+
+Run it separately from `promote_parquet_load`, so a failed delete never looks
+like a failed promotion. Don't use an age-based lifecycle rule on the bucket
+instead: if loads stop arriving for longer than its window, it deletes the files
+prod is serving.
+
 ## Tests
 
 ```bash

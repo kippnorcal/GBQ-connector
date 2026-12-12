@@ -10,3 +10,8 @@ class CloudFileNotFoundError(Exception):
 class PromotionError(Exception):
     """Raised when a load fails validation and is not published."""
     pass
+
+
+class PruneError(Exception):
+    """Raised when old loads cannot be pruned safely; nothing was deleted."""
+    pass
