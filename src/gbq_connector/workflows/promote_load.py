@@ -32,6 +32,12 @@ To undo a promotion, pass the URIs it returned to rollback_parquet_load:
 
     previous = promote_parquet_load(...)
     rollback_parquet_load("my-project.prod.events", previous)
+
+To delete old loads after a promotion, keeping the published load and the
+loads just before it:
+
+    prune_parquet_loads("my-bucket", "events", "my-project.prod.events",
+                        keep=3, protect_uris=previous)
 """
 
 import logging
@@ -44,7 +50,7 @@ import pyarrow.parquet as pq
 from google.api_core.exceptions import GoogleAPICallError, NotFound
 from google.cloud import bigquery, storage
 
-from gbq_connector.utils.exceptions import PromotionError
+from gbq_connector.utils.exceptions import PromotionError, PruneError
 
 log = logging.getLogger(__name__)
 
@@ -301,3 +307,156 @@ def rollback_parquet_load(
     log.info("Rolled back: %s now points to %s (was %s)",
              prod_table, previous_uris, replaced_uris)
     return replaced_uris
+
+def _load_ids(uris: list[str], bucket: str, root: str) -> set[str]:
+    """load_ids of the URIs that point inside gs://<bucket>/<root>load_id=<id>/."""
+    pattern = re.compile(
+        rf"gs://{re.escape(bucket)}/{re.escape(root)}load_id=({_SAFE_NAME.pattern})/"
+    )
+    ids = set()
+    for uri in uris:
+        match = pattern.match(uri)
+        if match:
+            ids.add(match.group(1))
+    return ids
+
+
+def _published_load_ids(bq: bigquery.Client, prod_table: str,
+                        bucket: str, root: str) -> set[str]:
+    """load_ids prod points at. Raises PruneError unless every source URI of
+    prod is a load folder under the root."""
+    try:
+        prod = bq.get_table(prod_table)
+    except NotFound as e:
+        raise PruneError(
+            f"{prod_table} does not exist, so no load is published. Nothing was deleted."
+        ) from e
+    if prod.external_data_configuration is None:
+        raise PruneError(f"{prod_table} is not an external table. Nothing was deleted.")
+
+    uris = list(prod.external_data_configuration.source_uris)
+    ids = _load_ids(uris, bucket, root)
+    if not uris or any(not _load_ids([u], bucket, root) for u in uris):
+        raise PruneError(
+            f"{prod_table} points at {uris}, which are not all load folders under "
+            f"gs://{bucket}/{root}. Nothing was deleted."
+        )
+    return ids
+
+
+def prune_parquet_loads(
+    bucket: str,
+    prefix_root: str,
+    prod_table: str,
+    *,
+    keep: int = 3,
+    protect_uris: Optional[list[str]] = None,
+    dry_run: bool = False,
+    project: Optional[str] = None,
+    bq_client: Optional[bigquery.Client] = None,
+    gcs_client: Optional[storage.Client] = None,
+) -> list[str]:
+    """
+    Delete old load folders, keeping the load prod points at and the loads
+    just before it.
+
+    Loads are ordered by load_id compared as text, so load_ids must sort in
+    the order they were written (e.g. "20261205T1100"). Taking the newest
+    load prod points at as the published load:
+
+      - the published load, and any load prod points at, is kept
+      - loads newer than the published one are kept: they may be in progress,
+        or failed loads worth looking at
+      - of the loads older than the published one, the newest keep - 1 are
+        kept and the rest are deleted
+      - loads in protect_uris are never deleted
+
+    Nothing records which past loads passed validation, so an older load that
+    failed counts towards keep. Pass the URIs promote_parquet_load returned as
+    protect_uris to be sure the load a rollback would go back to is kept.
+
+    Args:
+        bucket:       GCS bucket holding the loads.
+        prefix_root:  Path inside the bucket above the load_id= folders, as
+                      given to promote_parquet_load.
+        prod_table:   Fully qualified external table, as given to
+                      promote_parquet_load.
+        keep:         Number of loads to keep, counting the published one and
+                      those older than it. At least 2, so a rollback is
+                      possible.
+        protect_uris: Source URIs whose load folders must never be deleted,
+                      e.g. the list promote_parquet_load returned.
+        dry_run:      Log and return what would be deleted, without deleting.
+        project:      GCP project for clients this function creates. Defaults
+                      to the GBQ_PROJECT environment variable.
+        bq_client:    Optional existing BigQuery client to use.
+        gcs_client:   Optional existing Cloud Storage client to use.
+
+    Arguments after prod_table are keyword-only.
+
+    Returns:
+        The gs:// prefixes of the load folders deleted (or that would be, on
+        a dry run), oldest first.
+
+    Raises:
+        ValueError: keep is less than 2.
+        PruneError: prod does not exist, is not an external table, does not
+                    point at a load folder under prefix_root, points at a
+                    folder that is not in the bucket, or changed while this
+                    ran. Nothing is deleted.
+    """
+    if keep < 2:
+        raise ValueError(f"keep must be at least 2 so a rollback is possible, got {keep}")
+
+    root = f"{prefix_root.strip('/')}/"
+    project = project or getenv("GBQ_PROJECT")
+    bq = bq_client or bigquery.Client(project=project)
+    gcs = gcs_client or storage.Client(project=project)
+
+    published = _published_load_ids(bq, prod_table, bucket, root)
+    protected = published | _load_ids(list(protect_uris or []), bucket, root)
+
+    # List the load_id= folders directly under the root. With a delimiter,
+    # the folder names come in listing.prefixes, not as items.
+    listing = gcs.list_blobs(bucket, prefix=root, delimiter="/")
+    # Read every page: prefixes is filled in only as the iterator is consumed.
+    for _ in listing:
+        pass
+    folder = re.compile(rf"{re.escape(root)}load_id=({_SAFE_NAME.pattern})/")
+    load_ids = {
+        m.group(1) for m in (folder.fullmatch(p) for p in listing.prefixes) if m
+    }
+
+    missing = published - load_ids
+    if missing:
+        raise PruneError(
+            f"{prod_table} points at load(s) {sorted(missing)}, which have no folder "
+            f"in gs://{bucket}/{root}. Nothing was deleted."
+        )
+
+    newest_published = max(published)
+    older = sorted((i for i in load_ids if i < newest_published), reverse=True)
+    to_delete = sorted(i for i in older[keep - 1:] if i not in protected)
+
+    log.info("Loads in gs://%s/%s: %d, published: %s, to delete: %s",
+             bucket, root, len(load_ids), sorted(published), to_delete or "none")
+    prefixes = [f"{root}load_id={i}/" for i in to_delete]
+    if dry_run or not to_delete:
+        return [f"gs://{bucket}/{p}" for p in prefixes]
+
+    # Check prod again right before deleting, in case a promotion or rollback
+    # ran meanwhile and pointed it at one of these folders
+    if _published_load_ids(bq, prod_table, bucket, root) != published:
+        raise PruneError(
+            f"{prod_table} changed while pruning. Nothing was deleted; run again."
+        )
+
+    gcs_bucket = gcs.bucket(bucket)
+    deleted = []
+    for prefix in prefixes:
+        blobs = list(gcs.list_blobs(bucket, prefix=prefix))
+        # on_error: a file already deleted by someone else is not a failure
+        gcs_bucket.delete_blobs(blobs, on_error=lambda blob: None)
+        deleted.append(f"gs://{bucket}/{prefix}")
+        log.info("Deleted %d files in gs://%s/%s", len(blobs), bucket, prefix)
+    return deleted
