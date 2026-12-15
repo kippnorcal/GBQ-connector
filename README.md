@@ -41,7 +41,7 @@ pip install gbq-connector
 
 | Variable | Used by | Purpose |
 | --- | --- | --- |
-| `GBQ_PROJECT` | `BigQueryClient`, `CloudStorageClient`, promotion workflow | Default GCP project when none is passed in |
+| `GBQ_PROJECT` | `BigQueryClient`, `CloudStorageClient`, promotion workflows | Default GCP project when none is passed in |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Google clients | Path to a service account key file |
 | `DBT_BASE_URL` | `DbtClient` | dbt Cloud API base URL, ending in `/` (e.g. `https://cloud.getdbt.com/api/v2/accounts/`) |
 | `DBT_ACCOUNT_ID` | `DbtClient` | dbt Cloud account ID |
@@ -177,6 +177,91 @@ Run it separately from `promote_parquet_load`, so a failed delete never looks
 like a failed promotion. Don't use an age-based lifecycle rule on the bucket
 instead: if loads stop arriving for longer than its window, it deletes the files
 prod is serving.
+
+## Promoting a load into one partition
+
+`promote_parquet_load` points a table at one load. When separate loads should
+land in one table, such as one load per grad year, use
+`promote_parquet_partition`. It copies the load into a native BigQuery table that
+is integer-range partitioned on `partition_field`, replacing only that load's
+partition. The Parquet files stay in Cloud Storage.
+
+```python
+from gbq_connector import PromotionError, promote_parquet_partition
+
+try:
+    previous = promote_parquet_partition(
+        "20261205T110000",                      # load_id
+        "my-bucket",                            # bucket
+        "overgrad/students/grad_year=2027",     # prefix_root, above load_id=
+        "my-project.overgrad.students",         # prod_table
+        2027,                                   # partition_value
+        partition_field="grad_year",            # the default
+    )
+except PromotionError as e:
+    ...  # the 2027 partition still holds the previous load
+```
+
+Each run:
+
+1. adds up the row counts in the Parquet footers under
+   `gs://<bucket>/<prefix_root>/load_id=<load_id>/`
+2. loads exactly those files into a temporary table (in `staging_dataset`,
+   default the table's own dataset; it expires after a day and is dropped when
+   the run ends, pass or fail) and checks that BigQuery read the same number of rows
+3. checks that the new count is within `min_ratio`–`max_ratio` of the rows now in
+   the partition. If the partition is empty, the check is skipped and a warning
+   is logged
+4. writes the rows to `prod_table$<partition_value>`, replacing that partition
+   only. A `load_id` column records the load each row came from, and the function
+   fills in the partition column itself, so the Parquet files must contain
+   neither. The table is never dropped, so its grants, labels and description
+   are kept.
+
+On the first load it creates the table, partitioned on `partition_field` over
+`partition_range` (default `(2000, 2100)`, end exclusive, one value per
+partition). Runs for different partitions can run at the same time, including
+the first run that creates the table. Don't run two loads of the same partition
+at once.
+
+Columns new in a load are added to the table and read as `NULL` in other
+partitions. Columns a load lacks are written as `NULL` in its partition and
+logged as a warning. A column whose type changes fails the write with
+`PromotionError`.
+
+It returns the `load_id` the partition held before (or `None`). To roll back,
+promote that load again with the size check relaxed:
+
+```python
+promote_parquet_partition(previous, "my-bucket", "overgrad/students/grad_year=2027",
+                          "my-project.overgrad.students", 2027,
+                          min_ratio=0, max_ratio=float("inf"))
+```
+
+With `partition_value=None` the same steps replace the whole table instead, for
+data with no partition value. The table must not be partitioned, and its schema
+is replaced with the load's.
+
+### Deleting old loads of a partition
+
+`prune_partition_loads` follows the same rules as `prune_parquet_loads`. It finds
+the published load from the `load_id` values stored in the partition (or the
+whole table, for `partition_value=None`):
+
+```python
+from gbq_connector import prune_partition_loads
+
+prune_partition_loads(
+    "my-bucket", "overgrad/students/grad_year=2027", "my-project.overgrad.students", 2027,
+    keep=3,                        # the published load + the 2 loads before it
+    protect_load_ids=[previous],   # never delete the rollback target
+    dry_run=True,
+)
+```
+
+It raises `PruneError` and deletes nothing if the table or partition is missing,
+the published load has no folder under `prefix_root`, or the published load
+changes while it runs.
 
 ## Tests
 

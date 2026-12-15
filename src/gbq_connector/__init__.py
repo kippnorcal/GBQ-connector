@@ -8,6 +8,8 @@ from gbq_connector.utils.exceptions import (
 )
 from gbq_connector.workflows import (
     promote_parquet_load,
+    promote_parquet_partition,
     prune_parquet_loads,
+    prune_partition_loads,
     rollback_parquet_load,
 )
