@@ -416,9 +416,10 @@ def prune_parquet_loads(
     published = _published_load_ids(bq, prod_table, bucket, root)
     protected = published | _load_ids(list(protect_uris or []), bucket, root)
 
-    # List the load_id= folders directly under the root. The folder names
-    # come in the iterator's prefixes, filled in as its pages are read.
+    # List the load_id= folders directly under the root. With a delimiter,
+    # the folder names come in listing.prefixes, not as items.
     listing = gcs.list_blobs(bucket, prefix=root, delimiter="/")
+    # Read every page: prefixes is filled in only as the iterator is consumed.
     for _ in listing:
         pass
     folder = re.compile(rf"{re.escape(root)}load_id=({_SAFE_NAME.pattern})/")
